@@ -263,10 +263,21 @@ async function syncCuesForList(
   cueList: number,
   timeoutMs: number
 ): Promise<number> {
+  // Take this list's cues out first, so deleted cues don't linger; put them back if the sync fails.
+  const state = listener.getState();
+  const previous = Object.entries(state.cues).filter(([, cue]) => cue.cueList === cueList);
+  for (const [key] of previous) delete state.cues[key];
+
   // Dictionary-primary: /eos/get/cue/{list}/index + arg; noparts fallback when empty.
-  let count = await syncCuesViaPrimaryIndex(client, listener, cueList, timeoutMs);
-  if (count === 0) {
-    count = await syncCuesViaNopartsIndex(client, listener, cueList, timeoutMs);
+  let count: number;
+  try {
+    count = await syncCuesViaPrimaryIndex(client, listener, cueList, timeoutMs);
+    if (count === 0) {
+      count = await syncCuesViaNopartsIndex(client, listener, cueList, timeoutMs);
+    }
+  } catch (error) {
+    for (const [key, cue] of previous) state.cues[key] ??= cue;
+    throw error;
   }
 
   listener.getState().syncStatus.cuesAt[String(cueList)] = new Date().toISOString();
@@ -442,22 +453,25 @@ async function syncExtraTargets(
   const items: Record<string, ExtraTargetState> = {};
 
   for (let index = 0; index < count; index++) {
+    // Listen for the text before asking: both replies can arrive in one TCP chunk.
+    const textReply =
+      type === "macro"
+        ? listener.waitFor(outGetList0("macro/[\\d.]+/text"), timeoutMs).catch(() => undefined)
+        : undefined;
     await client.send(`/eos/get/${type}/index`, index);
     const msg = await listener.waitFor(outGetList0(`${type}/[\\d.]+`), timeoutMs);
     const number = Number(msg.address.split("/")[5]);
     const base = parseBaseRecordTarget(msg.args);
     const details = extraDetails(type, msg.args);
-    if (type === "macro") {
-      try {
-        const textMsg = await listener.waitFor(outGetList0(`macro/${number}/text`), 1500);
+    if (textReply) {
+      const textMsg = await Promise.race([textReply, sleep(1500).then(() => undefined)]);
+      if (textMsg && Number(textMsg.address.split("/")[5]) === number) {
         details.text = textMsg.args
           .slice(2)
           .map((x) => String(x))
           .join("")
           .replace(/[\r\n]+/g, " ")
           .trim();
-      } catch {
-        details.text = undefined;
       }
     }
     items[String(number)] = { type, number, uid: base.uid, label: base.label, details, raw: msg.args };

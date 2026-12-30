@@ -17,6 +17,10 @@ export class RecordingEosClient {
     this.sent.push({ address: resolved, args: [...args] });
   }
 
+  async runAsUser<T>(_userId: number, fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
+
   async sendCommand(path: "/eos/cmd" | "/eos/newcmd" | "/eos/event", text: string): Promise<void> {
     await this.send(path, text);
   }

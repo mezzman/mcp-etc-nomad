@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFile } from "node:fs/promises";
 import { Client } from "node-osc";
 import type { ServerConfig } from "../config.js";
@@ -15,26 +16,57 @@ export class EosClient {
     if (config.protocol !== "tcp") {
       this.udpClient = new Client(config.host, config.portTx);
     }
+    // A new connection starts without our /eos/user, so announce it again after a reconnect.
+    tcpLink?.on("close", () => {
+      this.announcedUser = undefined;
+    });
   }
 
   /** OSC user last announced with /eos/user (undefined = never). */
   private announcedUser?: number;
 
+  /** Set inside runAsUser: which user that section's sends go out as. */
+  private readonly userScope = new AsyncLocalStorage<number>();
+  private exclusive: Promise<void> | undefined;
+
+  /**
+   * Run fn with every send inside it going out as userId. Sends from other tool calls wait
+   * until fn settles, so they neither change user nor land in the middle of its command lines.
+   */
+  async runAsUser<T>(userId: number, fn: () => Promise<T>): Promise<T> {
+    while (this.exclusive) await this.exclusive;
+    let release!: () => void;
+    this.exclusive = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      return await this.userScope.run(userId, fn);
+    } finally {
+      this.exclusive = undefined;
+      release();
+    }
+  }
+
   async send(address: string, ...args: unknown[]): Promise<void> {
-    // Keep Eos's "current OSC user" in step with config.userId, so /eos/out/cmd and
+    const scopedUser = this.userScope.getStore();
+    if (scopedUser === undefined) {
+      while (this.exclusive) await this.exclusive;
+    }
+    const userId = scopedUser ?? this.config.userId;
+    // Keep Eos's "current OSC user" in step with the sending user, so /eos/out/cmd and
     // /eos/out/event/state report this client's own command line and Live/Blind mode
     // (verified on ETCnomad 3.3.9: user 5 had its own line, selection and mode).
-    if (address !== "/eos/user" && this.config.userId !== this.announcedUser) {
-      const target = this.config.userId;
-      if (!(target < 0 && this.announcedUser === undefined)) {
-        await this.rawSend("/eos/user", target);
+    if (address !== "/eos/user" && userId !== this.announcedUser) {
+      const previous = this.announcedUser;
+      if (!(userId < 0 && previous === undefined)) {
+        await this.rawSend("/eos/user", userId);
       }
-      this.announcedUser = target;
+      this.announcedUser = userId;
     }
     if (address === "/eos/user" && typeof args[0] === "number") {
       this.announcedUser = args[0];
     }
-    await this.rawSend(withUserPrefix(this.config, address), ...args);
+    await this.rawSend(withUserPrefix({ ...this.config, userId }, address), ...args);
   }
 
   private async rawSend(resolved: string, ...args: unknown[]): Promise<void> {

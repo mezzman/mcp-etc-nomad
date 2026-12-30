@@ -196,7 +196,7 @@ async function runShowWorkflow(
       ...(notes ?? []),
       "No OSC Save/Load verbs — Browser/key_press/CLI only. Never invent file paths.",
       refresh
-        ? "Ran sync_show_targets after show event — reconfigure fader/cue-list banks before trusting labels."
+        ? "Ran sync_show_targets after show event (not cues, patch or extras; sync those separately) — reconfigure fader/cue-list banks before trusting labels."
         : needsManual
           ? "Complete file selection in Browser CIA, then sync_show_targets."
           : undefined,

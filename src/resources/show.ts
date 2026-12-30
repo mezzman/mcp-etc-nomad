@@ -96,7 +96,10 @@ export function registerShowResources(server: McpServer, ctx: EosContext): void 
         cueList,
         cues,
         count: cues.length,
-        lastSyncedAt: state.syncStatus.cuesAt[String(cueList)] ?? state.lastSyncedAt,
+        lastSyncedAt: state.syncStatus.cuesAt[String(cueList)] ?? null,
+        hint: state.syncStatus.cuesAt[String(cueList)]
+          ? undefined
+          : `Cue list ${cueList} has not been synced. Run sync_show_targets with cues: [${cueList}].`,
       };
       return {
         contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(payload, null, 2) }],

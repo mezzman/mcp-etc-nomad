@@ -43,13 +43,8 @@ export function buildChannelSelectionText(items: Array<number | "thru" | "plus" 
   return `Chan ${words.join(" ")}`;
 }
 
-/** Send OSC channel selection steps (Thru / + / − via Dictionary keys). */
-export async function sendChannelSelection(
-  ctx: EosContext,
-  input: ChannelSelectionInput,
-  options: { enter?: boolean } = {}
-): Promise<string[]> {
-  const sent: string[] = [];
+/** Command-line text for a channel selection, for joining with a verb on the same line. */
+export function channelSelectionText(input: ChannelSelectionInput): string {
   const items: Array<number | "thru" | "plus" | "minus"> = [];
 
   if (input.channel !== undefined) {
@@ -83,11 +78,21 @@ export async function sendChannelSelection(
   if (items.length === 0) {
     throw new Error("Provide channel, channels, ranges, or from/thru for selection.");
   }
+  return buildChannelSelectionText(items);
+}
+
+/** Select channels on the command line (left open for a following key unless enter is set). */
+export async function sendChannelSelection(
+  ctx: EosContext,
+  input: ChannelSelectionInput,
+  options: { enter?: boolean } = {}
+): Promise<string[]> {
+  const sent: string[] = [];
 
   // Send the whole selection as one command-line string via /eos/newcmd (which clears the line first).
   // Sending bare /eos/chan <n> messages proved unreliable: after a terminated command Eos read a
   // single "/eos/chan 205" as "- Chan 205" (selecting every channel except 205).
-  const text = buildChannelSelectionText(items);
+  const text = channelSelectionText(input);
   await ctx.client.send("/eos/newcmd", options.enter ? `${text} Enter` : text);
   sent.push(`/eos/newcmd ${options.enter ? `${text} Enter` : text}`);
 

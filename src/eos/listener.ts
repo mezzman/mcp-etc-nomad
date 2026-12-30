@@ -22,6 +22,7 @@ export interface OscMessage {
 
 type Waiter = {
   pattern: RegExp;
+  accept?: (message: OscMessage) => boolean;
   resolve: (message: OscMessage) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -89,7 +90,12 @@ export class EosListener extends EventEmitter {
     this.waiters = [];
   }
 
-  waitFor(addressPattern: string | RegExp, timeoutMs = 3000): Promise<OscMessage> {
+  /** Resolve with the next message whose address matches (and that accept() allows, if given). */
+  waitFor(
+    addressPattern: string | RegExp,
+    timeoutMs = 3000,
+    accept?: (message: OscMessage) => boolean
+  ): Promise<OscMessage> {
     const pattern =
       typeof addressPattern === "string"
         ? new RegExp(`^${escapeRegex(addressPattern)}$`)
@@ -101,7 +107,7 @@ export class EosListener extends EventEmitter {
         reject(new Error(`Timed out waiting for OSC ${pattern}`));
       }, timeoutMs);
 
-      this.waiters.push({ pattern, resolve, reject, timer });
+      this.waiters.push({ pattern, accept, resolve, reject, timer });
     });
   }
 
@@ -114,7 +120,7 @@ export class EosListener extends EventEmitter {
     this.emit("message", message);
 
     this.waiters = this.waiters.filter((waiter) => {
-      if (!waiter.pattern.test(message.address)) {
+      if (!waiter.pattern.test(message.address) || (waiter.accept && !waiter.accept(message))) {
         return true;
       }
       clearTimeout(waiter.timer);
@@ -174,6 +180,14 @@ export class EosListener extends EventEmitter {
     const showEventMatch = address.match(/^\/eos\/out\/event\/show\/(\w+)$/);
     if (showEventMatch) {
       const event = showEventMatch[1];
+      if (event === "loaded" || event === "cleared") {
+        // The refresh after a load does not fetch these, so drop the old show's data.
+        this.state.cues = {};
+        this.state.patch = {};
+        this.state.extraTargets = {};
+        this.state.syncStatus.cuesAt = {};
+        this.state.syncStatus.patchAt = undefined;
+      }
       this.state.showFile = {
         ...this.state.showFile,
         lastEvent: event,

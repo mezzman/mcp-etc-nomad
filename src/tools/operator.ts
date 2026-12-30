@@ -18,7 +18,7 @@ import {
   buildMakeManualCommand,
   buildSetCueTimingCommand,
 } from "../eos/programming.js";
-import { sendChannelSelection, sendGroupSelection } from "../eos/selection.js";
+import { channelSelectionText, sendChannelSelection, sendGroupSelection } from "../eos/selection.js";
 import {
   buttonStateFields,
   buttonStateToEdge,
@@ -31,7 +31,7 @@ import {
   highlightStateSchema,
   timingValueSchema,
 } from "../specs/lighting-ops.js";
-import { gateLiveWrite, jsonResult, liveWriteFields, sendButton } from "./helpers.js";
+import { gateLiveWrite, jsonResult, liveWriteFields, sendAndReadLine, sendButton } from "./helpers.js";
 
 async function sendCliStep(ctx: EosContext, line: string): Promise<string> {
   const cmd = buildCommand(line, "enter");
@@ -184,11 +184,22 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
     }
   );
 
+  const unparkFields = {
+    ...channelSelectionFields,
+    already_parked: z
+      .boolean()
+      .optional()
+      .describe("Set after checking the desk, for channels that were not parked through this server."),
+    ...liveWriteFields,
+  };
+
   const unparkHandler = async ({
+    already_parked,
     confirm,
     allow_live,
     ...selection
   }: {
+    already_parked?: boolean;
     confirm?: boolean;
     allow_live?: boolean;
     channel?: number;
@@ -208,9 +219,33 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
       );
     }
 
-    let sent: string;
+    // Park is a toggle, so sending it to a channel that isn't parked would park it.
+    const unparked = expandChannelSelection(selection);
+    const known = new Set(ctx.listener.getState().parkedChannels);
+    const notKnown = unparked.filter((ch) => !known.has(ch));
+    if (notKnown.length > 0 && !already_parked) {
+      return jsonResult(
+        {
+          ok: false,
+          error:
+            `Not parked through this server: ${notKnown.join(", ")}. Nothing was sent, because Eos would park ` +
+            "a channel that isn't parked. Check the desk, then pass already_parked=true.",
+        },
+        true
+      );
+    }
+
+    let sent = "";
+    let prompt: string | undefined;
     try {
-      sent = await sendCliStep(ctx, buildChannelParkCli("Unpark", selection));
+      const line = buildChannelParkCli("Unpark", selection);
+      prompt = await sendAndReadLine(
+        ctx,
+        async () => {
+          sent = await sendCliStep(ctx, line);
+        },
+        (text) => /unpark/i.test(text)
+      );
     } catch (error) {
       return jsonResult(
         { ok: false, error: error instanceof Error ? error.message : String(error) },
@@ -218,7 +253,21 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
       );
     }
 
-    const unparked = expandChannelSelection(selection);
+    if (prompt === undefined) {
+      return jsonResult(
+        {
+          ok: false,
+          sent,
+          error:
+            "Eos did not ask to confirm an unpark, so no confirming Enter was sent. " +
+            "The channels may still be parked, or may have just been parked. Check the desk.",
+          commandLine: ctx.listener.getState().commandLine,
+        },
+        true
+      );
+    }
+    await sendButton(ctx, keyPress("enter"));
+
     ctx.listener.getState().parkedChannels = ctx.listener
       .getState()
       .parkedChannels.filter((ch) => !unparked.includes(ch));
@@ -229,11 +278,9 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
     "unpark",
     {
       description:
-        "Unpark via CLI 'Chan N Unpark' (/eos/newcmd) with shared channels/ranges selection.",
-      inputSchema: z.object({
-        ...channelSelectionFields,
-        ...liveWriteFields,
-      }),
+        "Unpark channels: 'Chan N Park' (a toggle in Eos), then Enter once Eos asks to confirm the unpark. " +
+        "Refuses channels not parked through this server unless already_parked=true.",
+      inputSchema: z.object(unparkFields),
       annotations: { destructiveHint: true },
     },
     unparkHandler
@@ -243,10 +290,7 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
     "unpark_channel",
     {
       description: "Deprecated alias of unpark.",
-      inputSchema: z.object({
-        ...channelSelectionFields,
-        ...liveWriteFields,
-      }),
+      inputSchema: z.object(unparkFields),
       annotations: { destructiveHint: true },
     },
     async (args) => {
@@ -433,9 +477,9 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
     "sneak",
     {
       description:
-        "Press [Sneak] via /eos/key/sneak. Optional channels/ranges select programmer first; omit selection to use current selection (like make_manual). Optional time prepends CLI Time N.",
+        "Press [Sneak] via /eos/key/sneak. Optional channels/ranges select programmer first; omit selection to use current selection. With a selection or time it is sent as one line: Chan 1 Sneak Time 5.",
       inputSchema: z.object({
-        time: timingValueSchema.optional().describe("Optional fade time before Sneak (CLI Time N)."),
+        time: timingValueSchema.optional().describe("Optional fade time (CLI Sneak Time N)."),
         edge: z.enum(["down", "up", "tap"]).optional(),
         ...channelSelectionFields,
         ...liveWriteFields,
@@ -447,11 +491,20 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
       if (blocked) return blocked;
 
       const steps: string[] = [];
-      if (hasChannelSelection(selection)) {
-        steps.push(...(await sendChannelSelection(ctx, selection)));
+      const hasSelection = hasChannelSelection(selection);
+      if ((hasSelection || time !== undefined) && (edge ?? "tap") !== "tap") {
+        return jsonResult({ ok: false, error: "edge=down|up can't be combined with channels or time." }, true);
       }
-      if (time !== undefined) {
-        steps.push(await sendCliStep(ctx, `Time ${time}`));
+      if (hasSelection || time !== undefined) {
+        // One line: a second /eos/newcmd would clear the selection and sneak every manual channel.
+        const verb = time !== undefined ? `Sneak Time ${time}` : "Sneak";
+        const line = hasSelection ? `${channelSelectionText(selection)} ${verb}` : verb;
+        // Without channels, append to the open command line so a current selection still applies.
+        const path = hasSelection ? "/eos/newcmd" : "/eos/cmd";
+        const text = buildCommand(line, "enter").text;
+        await ctx.client.send(path, text);
+        steps.push(`${path} ${text}`);
+        return jsonResult({ ok: true, action: "sneak", address: path, edge: "tap", time, steps });
       }
 
       const address = keyPress("sneak");
@@ -589,13 +642,12 @@ export function registerOperatorTools(server: McpServer, ctx: EosContext): void 
       const blocked = gateLiveWrite(ctx, { confirm, allow_live });
       if (blocked) return blocked;
 
-      const steps: string[] = [];
-      if (hasChannelSelection(selection)) {
-        steps.push(...(await sendChannelSelection(ctx, selection)));
-      }
-      const sent = await sendCliStep(ctx, buildMakeManualCommand());
-      steps.push(sent);
-      return jsonResult({ ok: true, action: "make_manual", path: "/eos/newcmd", sent, steps });
+      // One line: a second /eos/newcmd would clear the selection.
+      const line = hasChannelSelection(selection)
+        ? `${channelSelectionText(selection)} ${buildMakeManualCommand()}`
+        : buildMakeManualCommand();
+      const sent = await sendCliStep(ctx, line);
+      return jsonResult({ ok: true, action: "make_manual", path: "/eos/newcmd", sent, steps: [sent] });
     }
   );
 

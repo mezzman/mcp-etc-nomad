@@ -95,6 +95,15 @@ function formatRange(
   return `${start} Thru ${end}`;
 }
 
+/**
+ * Level for the command line. Eos reads a single digit after At as tens ("@ 5" = 50%),
+ * so 1-9 are zero-padded.
+ */
+export function formatCliLevel(level: number): string {
+  const whole = Math.round(level);
+  return whole > 0 && whole < 10 ? `0${whole}` : String(whole);
+}
+
 function recordVerb(mode: RecordMode): string {
   return mode === "record_only" ? "Record Only" : "Record";
 }
@@ -179,6 +188,8 @@ export function buildUpdateCommand(options: {
   merge?: boolean;
   time?: string;
   scope?: UpdateScope;
+  /** The desk's Track / Cue Only default; Cue_Only/Track toggles away from it. */
+  deskDefault?: "track" | "cue_only";
   style?: RecordStyle;
 }): string | BuiltProgrammingSteps {
   const style = options.style ?? "one_shot";
@@ -207,7 +218,12 @@ export function buildUpdateCommand(options: {
   // goes straight after Update and toggles the console default (Track on a stock desk).
   // "Cue 9 / 2 Update ..." and a trailing "Cue Only" are syntax errors.
   const parts: string[] = ["Update"];
-  if (options.scope === "cue_only") parts.push("Cue_Only/Track");
+  if (options.scope === "all") {
+    throw new Error('Update scope "all" has no verified command-line form. Use track or cue_only.');
+  }
+  if (options.scope !== undefined && options.scope !== (options.deskDefault ?? "track")) {
+    parts.push("Cue_Only/Track");
+  }
 
   if (options.target === "cue") {
     if (options.number !== undefined) {
@@ -515,7 +531,7 @@ export function buildParkCommand(options: {
       ? `Chan ${options.channel} Thru ${options.thru}`
       : `Chan ${options.channel}`;
   // Eos: "Chan 5 @ 50 Park" — a level after Park is dropped.
-  return options.level !== undefined ? `${sel} @ ${options.level} Park` : `${sel} Park`;
+  return options.level !== undefined ? `${sel} @ ${formatCliLevel(options.level)} Park` : `${sel} Park`;
 }
 
 export function buildUnparkCommand(options: { channel: number; thru?: number }): string {
@@ -524,8 +540,8 @@ export function buildUnparkCommand(options: { channel: number; thru?: number }):
     options.thru !== undefined && options.thru !== options.channel
       ? `Chan ${options.channel} Thru ${options.thru}`
       : `Chan ${options.channel}`;
-  // Eos replies "Unpark, Please Confirm" — include the confirming Enter.
-  return `${sel} Park Enter Enter`;
+  // Eos replies "Unpark, Please Confirm"; the caller sends the second Enter once it sees that.
+  return `${sel} Park`;
 }
 
 /** Build park/unpark CLI from shared selection — single channel or one Thru range only. */

@@ -69,12 +69,18 @@ class StubListener {
 
   start(): void {}
   async stop(): Promise<void> {}
-  waitFor(pattern: string | RegExp): Promise<{ address: string; args: unknown[] }> {
+  waitFor(
+    pattern: string | RegExp,
+    _timeoutMs?: number,
+    accept?: (message: { address: string; args: unknown[] }) => boolean
+  ): Promise<{ address: string; args: unknown[] }> {
     const re =
       typeof pattern === "string"
         ? new RegExp(`^${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`)
         : pattern;
-    const idx = this.queuedReplies.findIndex((item) => item.pattern.source === re.source);
+    const idx = this.queuedReplies.findIndex(
+      (item) => (item.pattern.source === re.source || re.test(item.address)) && (!accept || accept(item))
+    );
     if (idx < 0) {
       return Promise.reject(new Error(`waitFor not queued for ${re}`));
     }

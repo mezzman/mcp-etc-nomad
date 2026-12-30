@@ -135,7 +135,11 @@ async function sendProgrammingSteps(
       ...(notes ?? []),
       "No /eos/record verb — programming is CLI via /eos/newcmd only.",
       "String RX must be on or commands silently fail. Prefer Blind for programming.",
-      refresh ? "Cache refreshed via sync_show_targets." : "Call sync_show_targets before trusting resources.",
+      !refresh
+        ? "Call sync_show_targets before trusting resources."
+        : options.cueList !== undefined
+          ? `Cache refreshed via sync_show_targets (cues: list ${options.cueList} only).`
+          : "Cache refreshed via sync_show_targets, except cues: run it with cues=[list] before trusting get_cues.",
     ],
     refresh,
     eosVersion: ctx.config.eosVersion,
@@ -163,6 +167,15 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
       annotations: { destructiveHint: true },
     },
     async (args) => {
+      if (args.label && args.cueList === undefined) {
+        return jsonResult(
+          {
+            ok: false,
+            error: "Pass cueList with label: labels are set by cue list, and the desk's current list isn't known here. Nothing was recorded.",
+          },
+          true
+        );
+      }
       const text = buildRecordCommand({
         target: "cue",
         number: args.cue,
@@ -182,7 +195,21 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
         cueList: args.cueList,
         afterSend: args.label
           ? async () => {
-              const path = setCueLabel(args.cueList ?? 1, args.cue);
+              if (args.part !== undefined) {
+                const line = buildCommand(
+                  buildLabelCommand({
+                    target: "cue",
+                    number: args.cue,
+                    cueList: args.cueList,
+                    part: args.part,
+                    label: args.label as string,
+                  }),
+                  "enter"
+                ).text;
+                await ctx.client.send("/eos/newcmd", line);
+                return line;
+              }
+              const path = setCueLabel(args.cueList as number, args.cue);
               await ctx.client.send(path, args.label as string);
               return `${path} ${JSON.stringify(args.label)}`;
             }
@@ -202,7 +229,14 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
         block: z.boolean().optional(),
         merge: z.boolean().optional(),
         time: z.string().optional(),
-        scope: z.enum(["all", "cue_only", "track"]).optional(),
+        scope: z
+          .enum(["cue_only", "track"])
+          .optional()
+          .describe("Eos only has a Cue Only/Track toggle, so this is worked out from desk_default."),
+        desk_default: z
+          .enum(["track", "cue_only"])
+          .optional()
+          .describe("The desk's Track / Cue Only setting (Setup). Default track, as on a stock desk."),
         ...programmingTransportFields,
         ...liveWriteFields,
       }),
@@ -230,6 +264,7 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
         merge: args.merge,
         time: args.time,
         scope: args.scope as UpdateScope | undefined,
+        deskDefault: args.desk_default,
         style: args.style as RecordStyle | undefined,
       });
       return sendProgrammingSteps(ctx, text, {
@@ -557,15 +592,15 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
       const results: Array<Record<string, unknown>> = [];
       for (const f of fixtures) {
         const part = f.part ?? 1;
-        const ori = f.orientation ?? [0, 0, 0];
         // The OSC /eos/set/.../augment3d/position setter is accepted but not stored (Eos 3.2, verified);
         // the Patch-display command line works: "Chan N Position x / y / z" [+ "Chan N Orientation ...].
-        const value = [...f.position, ...ori].map(fmt).join(",");
+        const want = [...f.position, ...(f.orientation ?? [])];
+        const value = want.map(fmt).join(",");
         const chanRef = part > 1 ? `Chan ${f.channel} Part ${part}` : `Chan ${f.channel}`;
         await ctx.client.send("/eos/newcmd", "Patch Enter");
         await ctx.client.send("/eos/newcmd", `${chanRef} Position ${f.position.map(fmt).join(" / ")} Enter`);
         if (f.orientation) {
-          await ctx.client.send("/eos/newcmd", `${chanRef} Orientation ${ori.map(fmt).join(" / ")} Enter`);
+          await ctx.client.send("/eos/newcmd", `${chanRef} Orientation ${f.orientation.map(fmt).join(" / ")} Enter`);
         }
         await new Promise((res) => setTimeout(res, 150));
         let readback: unknown = undefined;
@@ -578,8 +613,8 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
           );
           const got = msg.args.slice(2, 8).map((a) => (typeof a === "number" ? a : NaN));
           readback = got;
-          const want = [...f.position, ...ori];
-          match = got.every((g, i) => Math.abs(g - want[i]) < 0.01);
+          // Orientation is only checked when it was sent.
+          match = want.every((w, i) => Math.abs((got[i] ?? NaN) - w) < 0.01);
         } catch {
           readback = "no reply";
         }
@@ -917,7 +952,10 @@ export function registerProgrammingTools(server: McpServer, ctx: EosContext): vo
         cueList,
         cues,
         count: cues.length,
-        lastSyncedAt: state.syncStatus.cuesAt[String(cueList)] ?? state.lastSyncedAt,
+        lastSyncedAt: state.syncStatus.cuesAt[String(cueList)] ?? null,
+        hint: state.syncStatus.cuesAt[String(cueList)]
+          ? undefined
+          : `Cue list ${cueList} has not been synced. Run sync_show_targets with cues: [${cueList}].`,
       });
     }
   );

@@ -76,12 +76,12 @@ const PATCH_INSTRUCTIONS = `You are patching fixtures on an ETC Eos Family conso
 
 ## Patch rules
 - Pin EOS_VERSION — patch syntax is version-sensitive.
-- Prefer fixtureTypeNumber over fixtureType names when automating.
+- Fixture types can't be chosen from the command line. Pass copyTypeFrom (a channel already patched as that type), or pick the type on the desk.
 - unpatch_channel ≠ delete_target.
 - sync_show_targets patch=true then get_patch or eos://show/patch.
 
 ## Examples
-- patch_channel channel=101 address=1 universe=1 fixtureTypeNumber=42
+- patch_channel channel=101 address=1 universe=1 copyTypeFrom=100
 - patch_copy_to sourceChannel=111 destChannel=116
 - patch_move sourceChannel=116 destChannel=120
 - unpatch_channel channel=101 confirm=true confirm_delete=true

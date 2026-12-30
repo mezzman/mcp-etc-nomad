@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { atLevel, channelDmx, channelLevel } from "../eos/addresses.js";
 import type { EosContext } from "../eos/context.js";
+import { formatCliLevel } from "../eos/programming.js";
 import { sendChannelSelection, sendGroupSelection, sendLevelAdjust } from "../eos/selection.js";
 import { channelSelectionFields, groupSelectionFields } from "../specs/lighting-ops.js";
 import { gateLiveWrite, jsonResult, liveWriteFields } from "./helpers.js";
@@ -91,7 +92,7 @@ export function registerLevelTools(server: McpServer, ctx: EosContext): void {
       // Eos has no per-channel raw DMX entry over OSC (/eos/chan/N/dmx and "@ DMX" both
       // land near 1%). Convert 0-255 to an intensity percent and set it on the CLI instead.
       const percent = Math.round((dmx / 255) * 100);
-      const text = `Chan ${channel} @ ${percent} Enter`;
+      const text = `Chan ${channel} @ ${formatCliLevel(percent)} Enter`;
       await ctx.client.send("/eos/newcmd", text);
       return jsonResult({
         ok: true,
@@ -169,7 +170,7 @@ export function registerLevelTools(server: McpServer, ctx: EosContext): void {
     {
       description:
         "Aim channels at an XYZ point (decimal metres, Augment3d coordinates) via /eos/chan/<n>/xyz. " +
-        "Needs each fixture's Augment3d position set (see set_fixture_3d). Optional intensity sets the level first. Live output change.",
+        "Needs each fixture's Augment3d position set (see set_fixture_3d). Optional intensity sets the level first. Live output change: from Blind it switches the desk to Live, which needs allow_live.",
       inputSchema: z.object({
         channels: z.array(z.number().int().positive()).min(1).max(100),
         x: z.number(),
@@ -185,6 +186,13 @@ export function registerLevelTools(server: McpServer, ctx: EosContext): void {
       if (blocked) return blocked;
       const sent: string[] = [];
       if (ctx.listener.getState().consoleMode !== "live") {
+        // The gate above lets Blind through, but this tool is about to go Live.
+        if (!ctx.config.allowLive && !allow_live) {
+          return jsonResult(
+            { ok: false, error: "This switches the desk to LIVE. Pass allow_live=true to execute, or set EOS_ALLOW_LIVE=true." },
+            true
+          );
+        }
         await ctx.client.send("/eos/newcmd", "Live Enter");
         sent.push("/eos/newcmd Live Enter");
       }
@@ -193,7 +201,7 @@ export function registerLevelTools(server: McpServer, ctx: EosContext): void {
         sent.push(`/eos/chan/${ch}/xyz ${x} ${y} ${zz}`);
       }
       if (intensity !== undefined) {
-        const line = `Chan ${channels.join(" + ")} @ ${intensity} Enter`;
+        const line = `Chan ${channels.join(" + ")} @ ${formatCliLevel(intensity)} Enter`;
         await ctx.client.send("/eos/newcmd", line);
         sent.push(`/eos/newcmd ${line}`);
       }

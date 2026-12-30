@@ -74,8 +74,14 @@ async function runGoToCue(ctx: EosContext, args: GoToCueRunArgs) {
     let line = buildGoToCueCommand({ cue, cueList, out, cueZero });
     if (time !== undefined) line += ` Time ${time}`;
     if (assert !== undefined && assert !== 0) steps.push("assert ignored on CLI path (use time)");
-    steps.push(await sendCliStep(ctx, line));
-    const fired = await waitForCueFire(ctx);
+    const fired = await sendAndWaitForCueFire(
+      ctx,
+      async () => {
+        steps.push(await sendCliStep(ctx, line));
+      },
+      // Out and cue 0 have no cue number to match, so nothing is reported for them.
+      hasCue ? { cueList, cue } : undefined
+    );
 
     return jsonResult({
       ok: true,
@@ -84,7 +90,7 @@ async function runGoToCue(ctx: EosContext, args: GoToCueRunArgs) {
       path: "/eos/newcmd",
       steps,
       fired: fired ?? null,
-      firedNote: fired ? undefined : "No cue-fire event seen within 1.5 s (already active, Out/0, or OSC TX off).",
+      firedNote: fired ? undefined : "No fire event for this cue within 1.5 s (already active, Out/0, or OSC TX off).",
       cueList,
       cue,
       out,
@@ -118,18 +124,39 @@ async function runGoToCue(ctx: EosContext, args: GoToCueRunArgs) {
   });
 }
 
-/** Wait briefly for Eos's /eos/out/event/cue/<list>/<cue>/fire to confirm what actually ran. */
-async function waitForCueFire(
+const CUE_FIRE = /^\/eos\/out\/event\/cue\/\d+\/[\d.]+\/fire$/;
+
+/**
+ * Send, then wait briefly for Eos's /eos/out/event/cue/<list>/<cue>/fire. Listening starts before
+ * the send. "any" takes the first fire event; otherwise it must be the requested cue.
+ */
+async function sendAndWaitForCueFire(
   ctx: EosContext,
+  send: () => Promise<void>,
+  expected: { cueList?: number; cue?: number | string } | "any" | undefined,
   timeoutMs = 1500
 ): Promise<{ cueList: number; cue: string } | undefined> {
-  try {
-    const msg = await ctx.listener.waitFor(/^\/eos\/out\/event\/cue\/\d+\/[\d.]+\/fire$/, timeoutMs);
-    const parts = msg.address.split("/");
-    return { cueList: Number(parts[5]), cue: parts[6] };
-  } catch {
+  if (expected === undefined) {
+    await send();
     return undefined;
   }
+  const parse = (address: string) => {
+    const parts = address.split("/");
+    return { cueList: Number(parts[5]), cue: parts[6] };
+  };
+  const reply = ctx.listener
+    .waitFor(CUE_FIRE, timeoutMs, ({ address }) => {
+      if (expected === "any") return true;
+      const fired = parse(address);
+      return (
+        Number(fired.cue) === Number(expected.cue) &&
+        (expected.cueList === undefined || fired.cueList === expected.cueList)
+      );
+    })
+    .then((msg) => parse(msg.address))
+    .catch(() => undefined);
+  await send();
+  return reply;
 }
 
 export function registerPlaybackTools(server: McpServer, ctx: EosContext): void {
@@ -221,10 +248,14 @@ export function registerPlaybackTools(server: McpServer, ctx: EosContext): void 
       if (blocked) return blocked;
 
       const address = "/eos/key/go_0";
-      await sendButton(ctx, address);
-      const fired = await waitForCueFire(ctx);
-      // [Go] runs the master playback, which may not be the list you expect.
-      return jsonResult({ ok: true, action: "cue_go", address, fired: fired ?? null });
+      const firstFire = await sendAndWaitForCueFire(ctx, () => sendButton(ctx, address), "any");
+      return jsonResult({
+        ok: true,
+        action: "cue_go",
+        address,
+        firstFireEvent: firstFire ?? null,
+        note: "firstFireEvent is the first cue fired in any list after [Go]; a follow in another list can appear here. Check get_active_cue.",
+      });
     }
   );
 

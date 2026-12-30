@@ -221,6 +221,30 @@ export function ensurePatchDisplay(ctx: EosContext): boolean {
   return mode === "live" || mode === "unknown";
 }
 
+/** True once Eos shows the command as finished ("#" at the end) or rejected. */
+export function isCommandLineSettled(line: string): boolean {
+  return /#\s*$/.test(line) || /\bError\b/i.test(line);
+}
+
+/**
+ * Run send(), then return the first new command line that satisfies done.
+ * Only messages arriving after send() starts count, so an old prompt is never mistaken for the
+ * result. Undefined on timeout (TCP 3032 refreshes only about once a second).
+ */
+export async function sendAndReadLine(
+  ctx: EosContext,
+  send: () => Promise<unknown>,
+  done: (line: string) => boolean = isCommandLineSettled,
+  timeoutMs = 3000
+): Promise<string | undefined> {
+  const reply = ctx.listener
+    .waitFor("/eos/out/cmd", timeoutMs, (m) => done(String(m.args[0] ?? "")))
+    .then((m) => String(m.args[0] ?? ""))
+    .catch(() => undefined);
+  await send();
+  return reply;
+}
+
 export async function sendButton(
   ctx: EosContext,
   address: string,

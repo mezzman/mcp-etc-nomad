@@ -169,14 +169,19 @@ describe("Lighting Expert priority pack", () => {
     assert.ok(client.sent.some((m) => m.address === "/eos/newcmd" && String(m.args[0]) === "Chan 5 - 3"));
   });
 
-  it("unpark accepts ranges selection", async () => {
-    const { server, client } = createHarness({ consoleMode: "blind" });
+  it("unpark accepts ranges selection and confirms once Eos asks", async () => {
+    const { server, client } = createHarness({
+      consoleMode: "blind",
+      oscReplies: [{ pattern: /^\/eos\/out\/cmd$/, address: "/eos/out/cmd", args: ["Unpark, Please Confirm"] }],
+    });
 
     await invokeTool(server, "unpark", {
       ranges: [{ from: 10, thru: 12 }],
+      already_parked: true,
       confirm: true,
     });
-    assert.match(String(client.sent.at(-1)?.args[0]), /Chan 10 Thru 12 Park/);
+    assert.equal(client.sent[0]?.args[0], "Chan 10 Thru 12 Park Enter");
+    assert.equal(client.sent.at(-1)?.address, "/eos/key/enter");
   });
 
   it("home on group uses /eos/group/{n}/home", async () => {
@@ -274,13 +279,8 @@ describe("Lighting Expert priority pack", () => {
       time: 5,
       confirm: true,
     });
-    const addresses = client.sent.map((m) => m.address);
-    assert.ok(client.sent.some((m) => m.address === "/eos/newcmd" && String(m.args[0]) === "Chan 1 + 2"));
-    assert.ok(addresses.includes("/eos/key/sneak"));
-    assert.ok(
-      client.sent.some((m) => m.address === "/eos/newcmd" && /Time 5/.test(String(m.args[0])))
-    );
-    assert.ok(addresses.includes("/eos/key/enter"));
+    // One line: a second newcmd would clear the selection and sneak every manual channel.
+    assert.deepEqual(client.sent, [{ address: "/eos/newcmd", args: ["Chan 1 + 2 Sneak Time 5 Enter"] }]);
   });
 
   it("sneak without selection uses current programmer selection", async () => {
@@ -295,22 +295,25 @@ describe("Lighting Expert priority pack", () => {
     const { server, client } = createHarness({ consoleMode: "blind" });
 
     await invokeTool(server, "make_manual", { channel: 10, confirm: true });
-    assert.ok(client.sent.some((m) => m.address === "/eos/newcmd" && String(m.args[0]) === "Chan 10"));
-    assert.match(String(client.sent.at(-1)?.args[0]), /Make Manual/);
+    assert.deepEqual(client.sent, [{ address: "/eos/newcmd", args: ["Chan 10 Make Manual Enter"] }]);
   });
 
   it("unpark_channel deprecated alias delegates to unpark", async () => {
-    const { server, client } = createHarness({ consoleMode: "blind" });
+    const { server, client } = createHarness({
+      consoleMode: "blind",
+      oscReplies: [{ pattern: /^\/eos\/out\/cmd$/, address: "/eos/out/cmd", args: ["Unpark, Please Confirm"] }],
+    });
 
     const result = await invokeTool(server, "unpark_channel", {
       ranges: [{ from: 10, thru: 12 }],
+      already_parked: true,
       confirm: true,
     });
     assert.equal(isToolError(result), false);
     const body = parseToolJson<{ action: string; canonicalAction: string }>(result);
     assert.equal(body.action, "unpark_channel");
     assert.equal(body.canonicalAction, "unpark");
-    assert.match(String(client.sent.at(-1)?.args[0]), /Park/);
+    assert.match(String(client.sent[0]?.args[0]), /Park/);
   });
 
   it("park_channel deprecated alias delegates to park", async () => {

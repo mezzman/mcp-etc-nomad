@@ -3,7 +3,7 @@ import * as z from "zod/v4";
 import { keyPress } from "../eos/addresses.js";
 import type { EosContext } from "../eos/context.js";
 import { channelSelectionFields } from "../specs/lighting-ops.js";
-import { gateLiveWrite, jsonResult, liveWriteFields, sendButton } from "./helpers.js";
+import { gateLiveWrite, isCommandLineSettled, jsonResult, liveWriteFields, sendAndReadLine, sendButton } from "./helpers.js";
 
 /*
  * Effect tools. Syntax verified on ETCnomad 3.3.9 over /eos/newcmd:
@@ -47,47 +47,52 @@ function formatTime(value: number | string): string {
   return String(value).trim();
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function sendLine(ctx: EosContext, text: string): Promise<string | undefined> {
-  await ctx.client.send("/eos/newcmd", text);
-  await sleep(400);
-  return ctx.listener.getState().commandLine;
-}
-
 function hasError(commandLine?: string): string | undefined {
   if (!commandLine) return undefined;
   const m = commandLine.match(/Error:?\s*(.*?)(#|$)/i);
   return m ? m[1].trim() || "Error" : undefined;
 }
 
+type LineResult = { commandLine?: string; error?: string; confirmed: boolean; note?: string };
+
+/** Send one line and report what Eos answered. Silence is reported as unconfirmed, not success. */
+async function sendLine(ctx: EosContext, text: string): Promise<LineResult> {
+  const commandLine = await sendAndReadLine(ctx, () => ctx.client.send("/eos/newcmd", text));
+  const confirmed = commandLine !== undefined;
+  return {
+    commandLine,
+    error: hasError(commandLine),
+    confirmed,
+    note: confirmed ? undefined : "Sent, but Eos did not report the result in time. Check the desk.",
+  };
+}
+
+// Prompt reads e.g. "BLIND: Effect  901 : " when the Effect List / editor has focus.
+const EFFECT_FOCUS = /^(BLIND|LIVE)?:?\s*Effect\s+[\d.]+\s*:/;
+
 function effectDisplayFocused(ctx: EosContext): boolean {
-  // Prompt reads e.g. "BLIND: Effect  901 : " when the Effect List / editor has focus.
-  return /^(BLIND|LIVE)?:?\s*Effect\s+\d+\s*:/.test(ctx.listener.getState().commandLine ?? "");
+  return EFFECT_FOCUS.test(ctx.listener.getState().commandLine ?? "");
 }
 
 /** Open the Effect List (blind) via /eos/key/open_effect_blind — verified on ETCnomad 3.3.9. */
 async function ensureEffectDisplay(ctx: EosContext): Promise<{ ok: boolean; opened: boolean }> {
-  if (effectDisplayFocused(ctx)) return { ok: true, opened: false };
-  await sendButton(ctx, keyPress("open_effect_blind"), "tap");
-  await sleep(600);
-  return { ok: effectDisplayFocused(ctx), opened: true };
+  // With a separate OSC user the cached line is that user's, not the console's, so always open.
+  if (ctx.config.userId < 0 && effectDisplayFocused(ctx)) return { ok: true, opened: false };
+  const line = await sendAndReadLine(
+    ctx,
+    () => sendButton(ctx, keyPress("open_effect_blind"), "tap"),
+    (text) => EFFECT_FOCUS.test(text)
+  );
+  return { ok: line !== undefined || effectDisplayFocused(ctx), opened: true };
 }
 
 /**
  * Creating/timing effects needs the Effect List display, which only the console's own user has
  * (a separate OSC user, e.g. EOS_USER_ID=5, gets "Effect Does Not Exist"). Run those steps as the
- * console user (-1 = no /eos/user prefix), then restore the configured user.
+ * console user (-1 = no /eos/user prefix); other tool calls wait and keep their own user.
  */
-async function asConsoleUser<T>(ctx: EosContext, fn: () => Promise<T>): Promise<T> {
-  const saved = ctx.config.userId;
-  if (saved < 0) return fn();
-  ctx.config.userId = -1;
-  try {
-    return await fn();
-  } finally {
-    ctx.config.userId = saved;
-  }
+function asConsoleUser<T>(ctx: EosContext, fn: () => Promise<T>): Promise<T> {
+  return ctx.client.runAsUser(-1, fn);
 }
 
 const effectNumber = z.number().int().positive().describe("Effect number");
@@ -109,9 +114,8 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
       const target = selectionText(sel);
       if (!target) return jsonResult({ ok: false, error: "Provide channel(s), ranges or group." }, true);
       const sent = `${target} Effect ${effect} Enter`;
-      const commandLine = await sendLine(ctx, sent);
-      const error = hasError(commandLine);
-      return jsonResult({ ok: !error, action: "apply_effect", sent, commandLine, error }, Boolean(error));
+      const result = await sendLine(ctx, sent);
+      return jsonResult({ ok: !result.error, action: "apply_effect", sent, ...result }, Boolean(result.error));
     }
   );
 
@@ -120,7 +124,8 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
     {
       description:
         "Stop an effect. With effect: stops that effect everywhere ('Effect 901 @ Enter'). " +
-        "With channels/group: stops effects on those channels ('Chan 201 Thru 204 Effect Enter').",
+        "With channels/group: stops all effects on those channels ('Chan 201 Thru 204 Effect Enter'). " +
+        "One effect on only some channels isn't supported, so pass one or the other.",
       inputSchema: z.object({
         effect: effectNumber.optional(),
         ...channelSelectionFields,
@@ -133,13 +138,22 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
       const blocked = gateLiveWrite(ctx, { confirm, allow_live });
       if (blocked) return blocked;
       const target = selectionText(sel);
+      if (target && effect !== undefined) {
+        return jsonResult(
+          {
+            ok: false,
+            error:
+              "Pass effect (stops it everywhere) or channels/group (stops every effect on them), not both. Nothing was sent.",
+          },
+          true
+        );
+      }
       let sent: string;
       if (target) sent = `${target} Effect Enter`;
       else if (effect !== undefined) sent = `Effect ${effect} @ Enter`;
       else return jsonResult({ ok: false, error: "Provide effect, or channel(s)/group." }, true);
-      const commandLine = await sendLine(ctx, sent);
-      const error = hasError(commandLine);
-      return jsonResult({ ok: !error, action: "stop_effect", sent, commandLine, error }, Boolean(error));
+      const result = await sendLine(ctx, sent);
+      return jsonResult({ ok: !result.error, action: "stop_effect", sent, ...result }, Boolean(result.error));
     }
   );
 
@@ -174,9 +188,25 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
       }
       const steps: string[] = display.opened ? ["/eos/key/open_effect_blind"] : [];
       const first = `Effect ${effect} Enter`;
-      let commandLine = await sendLine(ctx, first);
+      // An existing effect just becomes the focused one ("Effect 950 :"); a new one asks for a type.
+      const selected = new RegExp(`Effect\\s+${effect}\\s*:`);
+      let commandLine = await sendAndReadLine(
+        ctx,
+        () => ctx.client.send("/eos/newcmd", first),
+        (text) => /Create Type/i.test(text) || selected.test(text) || isCommandLineSettled(text)
+      );
       steps.push(first);
-      if (!/Create Type/i.test(commandLine ?? "")) {
+      const firstError = hasError(commandLine);
+      if (commandLine === undefined || firstError) {
+        return jsonResult({
+          ok: false,
+          action: "create_effect",
+          error: firstError ?? "Eos did not answer in time. The desk may be waiting at Create Type; check it before retrying.",
+          steps,
+          commandLine: commandLine ?? ctx.listener.getState().commandLine,
+        }, true);
+      }
+      if (!/Create Type/i.test(commandLine)) {
         return jsonResult({
           ok: false,
           action: "create_effect",
@@ -186,22 +216,45 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
           commandLine,
         }, true);
       }
-      await sendButton(ctx, keyPress(type), "tap");
-      await sleep(400);
+      // Wait for the prompt to go away, so the next line isn't typed into it.
+      const typed = await sendAndReadLine(
+        ctx,
+        () => sendButton(ctx, keyPress(type), "tap"),
+        (text) => !/Create Type/i.test(text)
+      );
       steps.push(`/eos/key/${type}`);
-      commandLine = ctx.listener.getState().commandLine;
-      if (cycleTime !== undefined) {
-        const line = `Effect ${effect} CycleTime ${formatTime(cycleTime)} Enter`;
-        commandLine = await sendLine(ctx, line);
+      const typeError = hasError(typed);
+      if (typed === undefined || typeError) {
+        return jsonResult({
+          ok: false,
+          action: "create_effect",
+          error: typeError ?? "Eos did not confirm the effect type. Check the desk before retrying.",
+          steps,
+          commandLine: typed ?? ctx.listener.getState().commandLine,
+        }, true);
+      }
+      commandLine = typed;
+      const problems: string[] = [];
+      let confirmed = true;
+      const runStep = async (line: string) => {
+        const result = await sendLine(ctx, line);
         steps.push(line);
+        commandLine = result.commandLine ?? commandLine;
+        if (result.error) problems.push(`${line}: ${result.error}`);
+        confirmed &&= result.confirmed;
+      };
+      if (cycleTime !== undefined) {
+        await runStep(`Effect ${effect} CycleTime ${formatTime(cycleTime)} Enter`);
       }
       if (label) {
-        const line = `Effect ${effect} Label ${label.replace(/[\r\n]+/g, " ").trim()} Enter`;
-        commandLine = await sendLine(ctx, line);
-        steps.push(line);
+        await runStep(`Effect ${effect} Label ${label.replace(/[\r\n]+/g, " ").trim()} Enter`);
       }
-      const error = hasError(commandLine);
-      return jsonResult({ ok: !error, action: "create_effect", effect, type, steps, commandLine, error }, Boolean(error));
+      const error = problems.length ? problems.join("; ") : undefined;
+      const note = confirmed ? undefined : "Created, but Eos did not confirm every later step in time. Check the desk.";
+      return jsonResult(
+        { ok: !error, action: "create_effect", effect, type, steps, commandLine, confirmed, note, error },
+        Boolean(error)
+      );
       });
     }
   );
@@ -232,9 +285,8 @@ export function registerEffectTools(server: McpServer, ctx: EosContext): void {
         }, true);
       }
       const sent = `Effect ${effect} CycleTime ${formatTime(cycleTime)} Enter`;
-      const commandLine = await sendLine(ctx, sent);
-      const error = hasError(commandLine);
-      return jsonResult({ ok: !error, action: "set_effect_timing", sent, commandLine, error }, Boolean(error));
+      const result = await sendLine(ctx, sent);
+      return jsonResult({ ok: !result.error, action: "set_effect_timing", sent, ...result }, Boolean(result.error));
       });
     }
   );

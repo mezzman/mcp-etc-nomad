@@ -3,7 +3,7 @@ import * as z from "zod/v4";
 import { oscReset } from "../eos/addresses.js";
 import type { EosContext } from "../eos/context.js";
 import { sendChannelSelection } from "../eos/selection.js";
-import { jsonResult } from "./helpers.js";
+import { gateLiveWrite, jsonResult, liveWriteFields } from "./helpers.js";
 
 export function registerQueryTools(server: McpServer, ctx: EosContext): void {
   server.registerTool(
@@ -146,15 +146,18 @@ export function registerQueryTools(server: McpServer, ctx: EosContext): void {
     {
       description:
         "Read back a channel's current parameter values (intensity, colour, pan/tilt, beam...) from " +
-        "/eos/out/active/wheel/*. Selects the channel (does not change levels), then waits for Eos to report. " +
+        "/eos/out/active/wheel/*. Clears the command line and selects the channel (does not change levels), so it needs the same confirmation as a write. Then waits for Eos to report. " +
         "Values are for the first selected channel.",
       inputSchema: z.object({
         channel: z.number().int().positive(),
         timeoutMs: z.number().int().positive().max(10000).optional(),
+        ...liveWriteFields,
       }),
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    async ({ channel, timeoutMs }) => {
+    async ({ channel, timeoutMs, confirm, allow_live }) => {
+      const blocked = gateLiveWrite(ctx, { confirm, allow_live });
+      if (blocked) return blocked;
       const t0 = Date.now();
       await sendChannelSelection(ctx, { channel }, { enter: true });
       try {
